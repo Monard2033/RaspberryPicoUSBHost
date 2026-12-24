@@ -154,7 +154,7 @@ static bool dfu_uart_log_allowed(void)
 #define RADIO_OFF_SETTLE_MS 10u
 /* Experimental post-CSN boot guard: queued inputs stay held during wake.
  * Validate wake after >=5 min idle; restore 250u if this 100u trial fails. */
-#define RADIO_BOOT_WAIT_MS  100u
+#define RADIO_BOOT_WAIT_MS  20u
 #define RADIO_WAKE_QUEUE_DEPTH 128u
 #define SPI_INPUT_QUEUE_DEPTH 128u
 #define RADIO_SLEEP_BLINK_COUNT 4u
@@ -207,7 +207,7 @@ static bool dfu_uart_log_allowed(void)
 // --- Battery (read locally, RP2040 is the sole "brain" for this) --------
 #define PIN_BATT_ADC      28   // GP28 = ADC2. Battery divider tap goes here.
 #define BATT_ADC_INPUT    2    // adc_select_input() channel matching GP28
-#define BATT_ADC_SCALE_NUM 9831u // Calibrated: 3984 mV physical = 1320 mV on GP28 (Vref=3.268V)
+#define BATT_ADC_SCALE_NUM 9817u // Calibrated from 3712 mV reported vs 3912 mV measured; GP28 = 1294 mV
 #define BATT_ADC_SCALE_DEN 4095u
 #define BATT_VALID_MIN_MV  2800  // Reject impossible/corrupt 1S telemetry.
 #define BATT_VALID_MAX_MV  4250
@@ -217,15 +217,16 @@ static bool dfu_uart_log_allowed(void)
 #define BATT_BOOT_SHOW_MS  8000
 #define BATT_EVENT_SHOW_MS 8000
 #define BATT_PULSE_WINDOW_MS 2000
-#define BATT_PULSE_PERIOD_MS 4500
+#define BATT_PULSE_PERIOD_MS 2500
 #define BATT_LED_UPDATE_MS  20
 #define BATT_POST_BOOT_SLOPE_GUARD_MS 3000
 #define BATT_CV_THRESHOLD_MV     4100  // Above 4.10V (~90-95%), TP4056 enters CV mode
-#define BATT_CHARGE_STEP_MV        10  // Sudden rise >= 10mV in 15s confirms plug-in
-#define BATT_CHARGE_SLOPE_MV        4  // Sustained rise >= 4mV in 15s confirms CC charging
-#define BATT_CHARGE_TREND_ENTER     3  // 3 confirmations (~3s) to enter CHARGING
-#define BATT_UNPLUG_DROP_MV        12  // Drop >= 12mV from charge peak confirms charger disconnected
+#define BATT_CHARGE_STEP_MV        15  // Sudden rise >= 15mV confirms 500mA plug-in (rejects 9-12mV backlight rebound)
+#define BATT_CHARGE_SLOPE_MV        2  // Sustained rise >= 2mV in 15s confirms CC charging
+#define BATT_CHARGE_STEP_CONFIRMS   2  // 2 samples (~500-1000ms delay) to enter CHARGING
+#define BATT_UNPLUG_DROP_MV        14  // Drop >= 14mV from charge peak confirms charger disconnected
 #define BATT_FULL_EXIT_MV        4120  // Voltage threshold to exit FULL after unplug
+#define BATT_NO_RISE_TIMEOUT_S     600 // CC mode fallback timeout (10 min) if flat/falling
 #define BATT_HISTORY_LEN           16  // 16 samples = 15-second rolling window at 1Hz
 
 // --- RGB LED, driven locally by RP2040 PWM on GP7, GP8, GP9 (Catod Comun) ---
@@ -2834,6 +2835,16 @@ static uint8_t battery_pct_for_mv(uint32_t batt_mv)
                      (BATT_MAX_MV - BATT_MIN_MV));
 }
 
+
+static void battery_reset_history(uint32_t val)
+{
+    for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
+        battery_history_mv[i] = val;
+    }
+    battery_history_idx = 0;
+    battery_history_filled = false;
+}
+
 static bool battery_visual_update_deferred(void)
 {
     return spi_retry_pending || spi_input_queue_count != 0 ||
@@ -2881,8 +2892,10 @@ static void battery_update_led(uint32_t now)
     }
 
     if (radio_power_state == RADIO_SYSTEM_OFF && keyboard_report_is_released()) {
-        led_pwm_enable(false);
-        return;
+        if (battery_led_state != BATT_LED_CHARGING && battery_led_state != BATT_LED_FULL) {
+            led_pwm_enable(false);
+            return;
+        }
     }
 
     if (!battery_sample_valid) {
@@ -2899,16 +2912,17 @@ static void battery_update_led(uint32_t now)
         led_apply(color);
         break;
     case BATT_LED_CHARGING:
-        /* Hardware-PWM breathing: one 0->100->0 pulse per second, or two
-         * smooth pulses in the existing two-second animation window. */
+        /* Hardware-PWM breathing: smooth pulse with minimum brightness floor
+         * so it is clearly visible and breathing continuously, never turning completely off. */
         {
             uint32_t const phase = (now - battery_state_started_ms) %
                                    BATT_PULSE_PERIOD_MS;
             uint32_t const half_period = BATT_PULSE_PERIOD_MS / 2u;
             uint32_t const ramp = phase < half_period ?
                                   phase : (BATT_PULSE_PERIOD_MS - phase);
+            uint8_t const min_brightness = 25;
             uint8_t const brightness = (uint8_t)(
-                (ramp * LED_PWM_WRAP) / half_period);
+                min_brightness + (((255u - min_brightness) * ramp) / half_period));
             led_apply(led_scale(color, brightness));
         }
         break;
@@ -2936,11 +2950,7 @@ static void battery_start_display(void)
     battery_last_tx_ms = battery_state_started_ms;
     battery_tx_pending = false;
     battery_spi_pending = false;
-    for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-        battery_history_mv[i] = initial_mv;
-    }
-    battery_history_idx = 0;
-    battery_history_filled = false;
+    battery_reset_history(initial_mv);
     battery_no_rise_seconds = 0;
     battery_update_led(battery_state_started_ms);
 
@@ -2957,9 +2967,13 @@ static void battery_set_led_state(enum battery_led_state next_state,
         return;
     }
     battery_led_state = next_state;
+    battery_pct = battery_pct_for_mv(battery_filtered_mv);
     battery_state_started_ms = now;
     battery_material_step = true;
     battery_tx_pending = true;
+    if (next_state == BATT_LED_CHARGING || next_state == BATT_LED_FULL) {
+        led_pwm_enable(true);
+    }
 }
 
 static void battery_sample_task(uint32_t now)
@@ -2981,11 +2995,7 @@ static void battery_sample_task(uint32_t now)
         battery_sample_valid = true;
         battery_material_step = true;
         battery_tx_pending = true;
-        for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-            battery_history_mv[i] = sample_mv;
-        }
-        battery_history_idx = 0;
-        battery_history_filled = false;
+        battery_reset_history(sample_mv);
         battery_no_rise_seconds = 0;
         return;
     }
@@ -2997,11 +3007,7 @@ static void battery_sample_task(uint32_t now)
         battery_baseline_mv = sample_mv;
         battery_charge_peak_mv = sample_mv;
         battery_trend_counter = 0;
-        for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-            battery_history_mv[i] = sample_mv;
-        }
-        battery_history_idx = 0;
-        battery_history_filled = false;
+        battery_reset_history(sample_mv);
         battery_no_rise_seconds = 0;
         return;
     }
@@ -3039,7 +3045,7 @@ static void battery_sample_task(uint32_t now)
 
     switch (battery_led_state) {
     case BATT_LED_IDLE: {
-        /* Check if battery reached full */
+        /* Check if battery reached full on battery power */
         if (battery_filtered_mv >= BATT_MAX_MV) {
             battery_charge_peak_mv = battery_filtered_mv;
             battery_baseline_mv = battery_filtered_mv;
@@ -3049,9 +3055,6 @@ static void battery_sample_task(uint32_t now)
             return;
         }
 
-        /* Check for charging entry:
-         * 1. Sudden plug-in step: >= 10 mV rise over baseline or 15s history
-         * 2. Sustained CC rise: delta_15s >= 4 mV (sustained climbing) */
         int32_t const diff_from_baseline = (int32_t)battery_filtered_mv - (int32_t)battery_baseline_mv;
         bool const plug_step = diff_from_baseline >= (int32_t)BATT_CHARGE_STEP_MV ||
                                (battery_history_filled && delta_15s >= (int32_t)BATT_CHARGE_STEP_MV);
@@ -3059,16 +3062,19 @@ static void battery_sample_task(uint32_t now)
 
         if (plug_step || cc_rising) {
             if (battery_trend_counter < 10) battery_trend_counter += 2;
-            if (battery_trend_counter >= BATT_CHARGE_TREND_ENTER) {
+            if (battery_trend_counter >= (plug_step ? BATT_CHARGE_STEP_CONFIRMS : 3)) {
                 battery_charge_peak_mv = battery_filtered_mv;
                 battery_baseline_mv = battery_filtered_mv;
                 battery_no_rise_seconds = 0;
+                battery_trend_counter = 0;
+                battery_reset_history(battery_filtered_mv);
+                led_pwm_enable(true);
                 battery_set_led_state(BATT_LED_CHARGING, now);
                 return;
             }
         } else if (diff_from_baseline < 0) {
-            /* Normal discharge: smoothly follow baseline downward */
-            battery_baseline_mv = (battery_baseline_mv * 7 + battery_filtered_mv) / 8;
+            /* Very slow baseline pull downwards (tau ~ 256s) so temporary backlight doesn't drag baseline down */
+            battery_baseline_mv = (battery_baseline_mv * 255 + battery_filtered_mv + 128) / 256;
             if (battery_trend_counter > 0) battery_trend_counter--;
         } else {
             /* Minor drift: very slow baseline pull and decay trend counter */
@@ -3083,7 +3089,7 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_no_rise_seconds = 0;
         } else {
-            if (battery_no_rise_seconds < 600) battery_no_rise_seconds++;
+            if (battery_no_rise_seconds < 3600) battery_no_rise_seconds++;
         }
         battery_baseline_mv = battery_charge_peak_mv;
 
@@ -3091,6 +3097,7 @@ static void battery_sample_task(uint32_t now)
         if (battery_filtered_mv >= BATT_MAX_MV) {
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_FULL, now);
             return;
         }
@@ -3102,21 +3109,21 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_UNPLUG_SHOW, now);
             return;
         }
 
-        /* In CC range (< 4.10V), if voltage has not risen at all for 45s and is flat/falling, exit to IDLE */
-        if (battery_filtered_mv < BATT_CV_THRESHOLD_MV && battery_no_rise_seconds >= 45 && delta_15s <= 0) {
+        /* In CC range (< 4.10V), if voltage has not risen at all for BATT_NO_RISE_TIMEOUT_S (600s) and flat/falling, exit to IDLE */
+        if (battery_filtered_mv < BATT_CV_THRESHOLD_MV && battery_no_rise_seconds >= BATT_NO_RISE_TIMEOUT_S && delta_15s <= 0) {
             battery_baseline_mv = battery_filtered_mv;
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_IDLE, now);
             return;
         }
-
-        /* In CV range (>= 4.10V / 95%+): REMAINS in CHARGING even with flat voltage! */
         break;
     }
 
@@ -3132,6 +3139,7 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_UNPLUG_SHOW, now);
             return;
         }
@@ -3182,11 +3190,12 @@ static void battery_telemetry_task(uint32_t now)
         return;
     }
 
+    uint32_t const tx_mv = battery_filtered_mv;
     uint8_t data[KBD_REPORT_LEN] = {
         battery_pct,
         battery_link_state(),
-        (uint8_t)battery_filtered_mv,
-        (uint8_t)(battery_filtered_mv >> 8),
+        (uint8_t)tx_mv,
+        (uint8_t)(tx_mv >> 8),
         battery_sequence++,
         (uint8_t)(0x01u | (battery_material_step ? 0x02u : 0x00u)),
         0,
@@ -3221,16 +3230,20 @@ static void battery_task(void)
         battery_charge_peak_mv = battery_filtered_mv;
         battery_trend_counter = 0;
         battery_no_rise_seconds = 0;
+        battery_reset_history(battery_filtered_mv);
         battery_material_step = true;
         battery_tx_pending = true;
     } else if (battery_led_state == BATT_LED_UNPLUG_SHOW &&
                now - battery_state_started_ms >= BATT_EVENT_SHOW_MS) {
-        battery_led_state = BATT_LED_IDLE;
+        battery_led_state = battery_sample_valid &&
+                            battery_filtered_mv >= BATT_MAX_MV ?
+                            BATT_LED_FULL : BATT_LED_IDLE;
         battery_state_started_ms = now;
         battery_baseline_mv = battery_filtered_mv;
         battery_charge_peak_mv = battery_filtered_mv;
         battery_trend_counter = 0;
         battery_no_rise_seconds = 0;
+        battery_reset_history(battery_filtered_mv);
         battery_material_step = true;
         battery_tx_pending = true;
     }
