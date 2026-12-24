@@ -12,6 +12,9 @@
 #include "hardware/watchdog.h"
 #include "hardware/structs/watchdog.h"
 #include "hardware/structs/psm.h"
+#include "hardware/structs/rosc.h"
+#include "hardware/pll.h"
+#include "hardware/xosc.h"
 #include "pico/flash.h"
 #include "bsp/board_api.h"
 #include "tusb.h"
@@ -91,9 +94,42 @@ static bool dfu_uart_log_allowed(void)
 #define LINK_CONTROL_SYSTEM_OFF 0x01
 #define LINK_CONTROL_POLL_ACK   0x02
 #define LINK_CONTROL_SESSION_RESET 0x03
+/* Host-off System OFF variant: the Transmitter keeps querying the Receiver
+ * about once a second and raises MISO (GP16) when the PC is back. */
+#define LINK_CONTROL_HOST_SLEEP 0x04
 #define LINK_ACK_MAGIC           0x5A
 #define LINK_ACK_TYPE_LOCK_STATE 0x01
 #define LINK_ACK_TYPE_DFU       0x02
+#define LINK_ACK_TYPE_HOST_STATE  0x03  /* Receiver: data[0]=1 -> PC off   */
+#define LINK_ACK_TYPE_LINK_STATUS 0x04  /* Transmitter: data[0]=1 -> no RX */
+#define HOST_STATE_OFF          0x01
+#define LINK_STATUS_DOWN        0x01
+
+/* Host-off DORMANT: when the PC is off (Receiver reports a long USB suspend)
+ * or the dongle is unreachable for HOST_LINK_LOST_MS, stop PIO-USB, power the
+ * nRF52840 down and put the RP2040 into DORMANT with no wake source. Only a
+ * power cycle (off -> on) brings the keyboard back. */
+#ifndef HOST_OFF_DORMANT_ENABLE
+#define HOST_OFF_DORMANT_ENABLE 1
+#endif
+/* Battery telemetry alone reaches the dongle every 20 s, so 20 s with every
+ * frame unacknowledged means the dongle is unpowered. A false positive costs
+ * little: the sleeping Transmitter wakes the keyboard on the next HOST_ON. */
+#ifndef HOST_LINK_LOST_MS
+#define HOST_LINK_LOST_MS        (20u * 1000u)
+#endif
+/* While the radio sleeps after RADIO_INACTIVITY_MS, wake it this often for a
+ * short poll so a PC shut down after a long idle period is still noticed.
+ * 0 disables the periodic check. */
+#ifndef HOST_CHECK_INTERVAL_MS
+#define HOST_CHECK_INTERVAL_MS   (60u * 1000u)
+#endif
+/* The reply to poll N is visible on MISO from poll N+2 (snapshot is armed
+ * right after each transaction), so three polls cover one round trip. */
+#define HOST_CHECK_POLLS         3u
+#define HOST_CHECK_POLL_MS       150u
+#define HOST_CHECK_TIMEOUT_MS    1500u
+#define HOST_OFF_RADIO_WAIT_MS   2000u
 
 #define FLASH_STAGING_OFFSET (1024u * 1024u)   /* 1MB offset (safe for 2MB, 4MB, 8MB, 16MB) */
 #define FLASH_STAGING_MAX_SIZE (900u * 1024u)  /* Up to 900KB firmware image size */
@@ -118,7 +154,7 @@ static bool dfu_uart_log_allowed(void)
 #define RADIO_OFF_SETTLE_MS 10u
 /* Experimental post-CSN boot guard: queued inputs stay held during wake.
  * Validate wake after >=5 min idle; restore 250u if this 100u trial fails. */
-#define RADIO_BOOT_WAIT_MS  100u
+#define RADIO_BOOT_WAIT_MS  20u
 #define RADIO_WAKE_QUEUE_DEPTH 128u
 #define SPI_INPUT_QUEUE_DEPTH 128u
 #define RADIO_SLEEP_BLINK_COUNT 4u
@@ -171,7 +207,7 @@ static bool dfu_uart_log_allowed(void)
 // --- Battery (read locally, RP2040 is the sole "brain" for this) --------
 #define PIN_BATT_ADC      28   // GP28 = ADC2. Battery divider tap goes here.
 #define BATT_ADC_INPUT    2    // adc_select_input() channel matching GP28
-#define BATT_ADC_SCALE_NUM 9831u // Calibrated: 3984 mV physical = 1320 mV on GP28 (Vref=3.268V)
+#define BATT_ADC_SCALE_NUM 9817u // Calibrated from 3712 mV reported vs 3912 mV measured; GP28 = 1294 mV
 #define BATT_ADC_SCALE_DEN 4095u
 #define BATT_VALID_MIN_MV  2800  // Reject impossible/corrupt 1S telemetry.
 #define BATT_VALID_MAX_MV  4250
@@ -181,15 +217,16 @@ static bool dfu_uart_log_allowed(void)
 #define BATT_BOOT_SHOW_MS  8000
 #define BATT_EVENT_SHOW_MS 8000
 #define BATT_PULSE_WINDOW_MS 2000
-#define BATT_PULSE_PERIOD_MS 4500
+#define BATT_PULSE_PERIOD_MS 2500
 #define BATT_LED_UPDATE_MS  20
 #define BATT_POST_BOOT_SLOPE_GUARD_MS 3000
 #define BATT_CV_THRESHOLD_MV     4100  // Above 4.10V (~90-95%), TP4056 enters CV mode
-#define BATT_CHARGE_STEP_MV        10  // Sudden rise >= 10mV in 15s confirms plug-in
-#define BATT_CHARGE_SLOPE_MV        4  // Sustained rise >= 4mV in 15s confirms CC charging
-#define BATT_CHARGE_TREND_ENTER     3  // 3 confirmations (~3s) to enter CHARGING
-#define BATT_UNPLUG_DROP_MV        12  // Drop >= 12mV from charge peak confirms charger disconnected
+#define BATT_CHARGE_STEP_MV        15  // Sudden rise >= 15mV confirms 500mA plug-in (rejects 9-12mV backlight rebound)
+#define BATT_CHARGE_SLOPE_MV        2  // Sustained rise >= 2mV in 15s confirms CC charging
+#define BATT_CHARGE_STEP_CONFIRMS   2  // 2 samples (~500-1000ms delay) to enter CHARGING
+#define BATT_UNPLUG_DROP_MV        14  // Drop >= 14mV from charge peak confirms charger disconnected
 #define BATT_FULL_EXIT_MV        4120  // Voltage threshold to exit FULL after unplug
+#define BATT_NO_RISE_TIMEOUT_S     600 // CC mode fallback timeout (10 min) if flat/falling
 #define BATT_HISTORY_LEN           16  // 16 samples = 15-second rolling window at 1Hz
 
 // --- RGB LED, driven locally by RP2040 PWM on GP7, GP8, GP9 (Catod Comun) ---
@@ -342,6 +379,19 @@ enum radio_power_state {
 };
 
 static enum radio_power_state radio_power_state = RADIO_AWAKE;
+
+/* Host-off state. Written on core 1 (SPI ACK + radio tasks); core 0 only
+ * reads host_dormant_ready and then takes the whole chip down. */
+static volatile bool host_off_requested;
+static volatile bool host_dormant_ready;
+static uint32_t host_off_requested_ms;
+static bool host_link_down_valid;
+static uint32_t host_link_down_since_ms;
+static bool radio_host_check_active;
+static uint32_t radio_host_check_started_ms;
+static uint8_t radio_host_check_polls;
+static bool radio_host_check_quiet_sleep;
+static uint32_t radio_host_check_due_ms;
 static uint32_t radio_last_activity_ms;
 static uint32_t radio_transition_after_ms;
 static bool radio_wake_requested;
@@ -1226,12 +1276,55 @@ static void ota_diag_blink(uint8_t color)
 }
 #endif
 
+static void host_off_request(char const *reason)
+{
+    (void)reason;  /* printf() compiles out in silent builds */
+#if HOST_OFF_DORMANT_ENABLE
+#if WIRELESS_KEYBOARD_OTA_SUPPORT
+    if (dfu_session_active) return;
+#endif
+    if (host_off_requested) return;
+    host_off_requested_ms = board_millis();
+    host_off_requested = true;
+    printf("[POWER] Host off (%s): entering DORMANT\n", reason);
+#endif
+}
+
 static void spi_process_ack(uint8_t const rx[LINK_FRAME_LEN])
 {
     struct link_ack_frame ack;
 
     memcpy(&ack, rx, sizeof(ack));
     if (ack.magic != LINK_ACK_MAGIC || ack.version != LINK_VERSION) {
+        return;
+    }
+
+    if (ack.type == LINK_ACK_TYPE_LINK_STATUS) {
+        if (ack.data[0] != LINK_STATUS_DOWN) {
+            host_link_down_valid = false;
+            return;
+        }
+        uint32_t const now = board_millis();
+        if (!host_link_down_valid) {
+            host_link_down_valid = true;
+            host_link_down_since_ms = now;
+        } else if ((uint32_t)(now - host_link_down_since_ms) >=
+                   HOST_LINK_LOST_MS) {
+            host_off_request("dongle unreachable");
+        }
+        return;
+    }
+
+    /* Typed frames came from a live Receiver. Type 0 is only the fresh-boot
+     * placeholder of a just-woken nRF and says nothing about the link. */
+    if (ack.type != 0x00u) {
+        host_link_down_valid = false;
+    }
+
+    if (ack.type == LINK_ACK_TYPE_HOST_STATE) {
+        if (ack.data[0] == HOST_STATE_OFF) {
+            host_off_request("PC USB suspended");
+        }
         return;
     }
 
@@ -1544,7 +1637,8 @@ static void spi_ack_poll_task(void)
     }
 #endif
 
-    uint32_t const interval = SPI_ACK_POLL_IDLE_MS;
+    uint32_t const interval = radio_host_check_active ?
+                              HOST_CHECK_POLL_MS : SPI_ACK_POLL_IDLE_MS;
 
     if (radio_power_state != RADIO_AWAKE || spi_retry_pending ||
         spi_input_queue_count != 0 || battery_spi_pending ||
@@ -1556,6 +1650,9 @@ static void spi_ack_poll_task(void)
 
     spi_last_ack_poll_ms = now;
     spi_send_control_command(LINK_CONTROL_POLL_ACK);
+    if (radio_host_check_active && radio_host_check_polls < 0xFFu) {
+        radio_host_check_polls++;
+    }
 }
 
 static bool keyboard_report_is_released(void)
@@ -1620,6 +1717,63 @@ static void radio_start_wake(void)
     led_pwm_enable(true);
 }
 
+/* Host is gone: put the nRF52840 into System OFF (keypresses no longer wake
+ * it), then hand over to core 0 for DORMANT. Bounded by
+ * HOST_OFF_RADIO_WAIT_MS so a stuck SPI link can never keep the RP2040 up;
+ * the Transmitter also has its own 5-minute idle System OFF fallback. */
+static void host_off_power_task(uint32_t now)
+{
+    if (host_dormant_ready) return;
+
+    bool const timed_out = (uint32_t)(now - host_off_requested_ms) >=
+                           HOST_OFF_RADIO_WAIT_MS;
+    radio_wake_requested = false;
+    radio_host_check_active = false;
+
+    switch (radio_power_state) {
+    case RADIO_SYSTEM_OFF:
+        host_dormant_ready = true;
+        return;
+
+    case RADIO_POWERING_OFF:
+        if ((!spi_retry_pending && spi_input_queue_count == 0) || timed_out) {
+            radio_power_state = RADIO_SYSTEM_OFF;
+            host_dormant_ready = true;
+        }
+        return;
+
+    case RADIO_WAKING:
+        if ((int32_t)(now - radio_transition_after_ms) < 0 && !timed_out) {
+            return;
+        }
+        /* Inputs captured for a PC that is off are meaningless. */
+        radio_wake_queue_count = 0;
+        radio_wake_queue_head = 0;
+        radio_power_state = RADIO_AWAKE;
+        return;
+
+    case RADIO_AWAKE:
+    default:
+        if (timed_out) {
+            host_dormant_ready = true;
+            return;
+        }
+        if (spi_retry_pending || spi_input_queue_count != 0) {
+            return;
+        }
+        battery_spi_pending = false;
+        {
+            uint8_t const command[KBD_REPORT_LEN] = {
+                LINK_CONTROL_HOST_SLEEP, 0, 0, 0, 0, 0, 0, 0
+            };
+            if (spi_queue_input(LINK_TYPE_CONTROL, command)) {
+                radio_power_state = RADIO_POWERING_OFF;
+            }
+        }
+        return;
+    }
+}
+
 static void radio_power_task(void)
 {
 #if WIRELESS_KEYBOARD_OTA_SUPPORT
@@ -1627,11 +1781,27 @@ static void radio_power_task(void)
 #endif
     uint32_t const now = board_millis();
 
+    if (host_off_requested) {
+        host_off_power_task(now);
+        return;
+    }
+
     if (radio_power_state == RADIO_SYSTEM_OFF) {
         if (radio_wake_requested &&
             (int32_t)(now - radio_transition_after_ms) >= 0) {
             radio_start_wake();
+            return;
         }
+#if HOST_OFF_DORMANT_ENABLE && HOST_CHECK_INTERVAL_MS
+        /* Periodic host check: a short wake with a few polls, no LED cue. */
+        if ((int32_t)(now - radio_host_check_due_ms) >= 0 &&
+            (int32_t)(now - radio_transition_after_ms) >= 0) {
+            radio_host_check_active = true;
+            radio_host_check_polls = 0;
+            radio_host_check_started_ms = now;
+            radio_start_wake();
+        }
+#endif
         return;
     }
 
@@ -1644,10 +1814,17 @@ static void radio_power_task(void)
          * Battery is latest-state-only and must never postpone System OFF. */
         battery_spi_pending = false;
         battery_tx_pending = true;
-        radio_sleep_indicator_active = true;
+        /* A host-check cycle goes back to sleep silently (no blue blink). */
+        radio_sleep_indicator_active = !radio_host_check_quiet_sleep;
+        radio_host_check_quiet_sleep = false;
         radio_sleep_indicator_started_ms = now;
         radio_power_state = RADIO_SYSTEM_OFF;
         radio_transition_after_ms = now + RADIO_OFF_SETTLE_MS;
+        /* After a "dongle unreachable" check, confirm it HOST_LINK_LOST_MS
+         * later instead of waiting a whole normal check interval. */
+        radio_host_check_due_ms = now + (host_link_down_valid ?
+                                         HOST_LINK_LOST_MS :
+                                         HOST_CHECK_INTERVAL_MS);
 #if PERIODIC_DEBUG
         printf("[POWER] nRF52840 System OFF control completed\n");
 #endif
@@ -1691,6 +1868,19 @@ static void radio_power_task(void)
             }
         }
         return;
+    }
+
+    if (radio_host_check_active) {
+        /* Stay up until the Receiver's reply has had time to reach MISO. */
+        if (radio_host_check_polls < HOST_CHECK_POLLS &&
+            (uint32_t)(now - radio_host_check_started_ms) <
+                HOST_CHECK_TIMEOUT_MS) {
+            return;
+        }
+        radio_host_check_active = false;
+        /* Real input during the check restarts the normal idle timer. */
+        radio_host_check_quiet_sleep =
+            (uint32_t)(now - radio_last_activity_ms) >= RADIO_INACTIVITY_MS;
     }
 
     if ((uint32_t)(now - radio_last_activity_ms) < RADIO_INACTIVITY_MS ||
@@ -2645,6 +2835,16 @@ static uint8_t battery_pct_for_mv(uint32_t batt_mv)
                      (BATT_MAX_MV - BATT_MIN_MV));
 }
 
+
+static void battery_reset_history(uint32_t val)
+{
+    for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
+        battery_history_mv[i] = val;
+    }
+    battery_history_idx = 0;
+    battery_history_filled = false;
+}
+
 static bool battery_visual_update_deferred(void)
 {
     return spi_retry_pending || spi_input_queue_count != 0 ||
@@ -2692,8 +2892,10 @@ static void battery_update_led(uint32_t now)
     }
 
     if (radio_power_state == RADIO_SYSTEM_OFF && keyboard_report_is_released()) {
-        led_pwm_enable(false);
-        return;
+        if (battery_led_state != BATT_LED_CHARGING && battery_led_state != BATT_LED_FULL) {
+            led_pwm_enable(false);
+            return;
+        }
     }
 
     if (!battery_sample_valid) {
@@ -2710,16 +2912,17 @@ static void battery_update_led(uint32_t now)
         led_apply(color);
         break;
     case BATT_LED_CHARGING:
-        /* Hardware-PWM breathing: one 0->100->0 pulse per second, or two
-         * smooth pulses in the existing two-second animation window. */
+        /* Hardware-PWM breathing: smooth pulse with minimum brightness floor
+         * so it is clearly visible and breathing continuously, never turning completely off. */
         {
             uint32_t const phase = (now - battery_state_started_ms) %
                                    BATT_PULSE_PERIOD_MS;
             uint32_t const half_period = BATT_PULSE_PERIOD_MS / 2u;
             uint32_t const ramp = phase < half_period ?
                                   phase : (BATT_PULSE_PERIOD_MS - phase);
+            uint8_t const min_brightness = 25;
             uint8_t const brightness = (uint8_t)(
-                (ramp * LED_PWM_WRAP) / half_period);
+                min_brightness + (((255u - min_brightness) * ramp) / half_period));
             led_apply(led_scale(color, brightness));
         }
         break;
@@ -2747,11 +2950,7 @@ static void battery_start_display(void)
     battery_last_tx_ms = battery_state_started_ms;
     battery_tx_pending = false;
     battery_spi_pending = false;
-    for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-        battery_history_mv[i] = initial_mv;
-    }
-    battery_history_idx = 0;
-    battery_history_filled = false;
+    battery_reset_history(initial_mv);
     battery_no_rise_seconds = 0;
     battery_update_led(battery_state_started_ms);
 
@@ -2768,9 +2967,13 @@ static void battery_set_led_state(enum battery_led_state next_state,
         return;
     }
     battery_led_state = next_state;
+    battery_pct = battery_pct_for_mv(battery_filtered_mv);
     battery_state_started_ms = now;
     battery_material_step = true;
     battery_tx_pending = true;
+    if (next_state == BATT_LED_CHARGING || next_state == BATT_LED_FULL) {
+        led_pwm_enable(true);
+    }
 }
 
 static void battery_sample_task(uint32_t now)
@@ -2792,11 +2995,7 @@ static void battery_sample_task(uint32_t now)
         battery_sample_valid = true;
         battery_material_step = true;
         battery_tx_pending = true;
-        for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-            battery_history_mv[i] = sample_mv;
-        }
-        battery_history_idx = 0;
-        battery_history_filled = false;
+        battery_reset_history(sample_mv);
         battery_no_rise_seconds = 0;
         return;
     }
@@ -2808,11 +3007,7 @@ static void battery_sample_task(uint32_t now)
         battery_baseline_mv = sample_mv;
         battery_charge_peak_mv = sample_mv;
         battery_trend_counter = 0;
-        for (uint8_t i = 0; i < BATT_HISTORY_LEN; ++i) {
-            battery_history_mv[i] = sample_mv;
-        }
-        battery_history_idx = 0;
-        battery_history_filled = false;
+        battery_reset_history(sample_mv);
         battery_no_rise_seconds = 0;
         return;
     }
@@ -2850,7 +3045,7 @@ static void battery_sample_task(uint32_t now)
 
     switch (battery_led_state) {
     case BATT_LED_IDLE: {
-        /* Check if battery reached full */
+        /* Check if battery reached full on battery power */
         if (battery_filtered_mv >= BATT_MAX_MV) {
             battery_charge_peak_mv = battery_filtered_mv;
             battery_baseline_mv = battery_filtered_mv;
@@ -2860,9 +3055,6 @@ static void battery_sample_task(uint32_t now)
             return;
         }
 
-        /* Check for charging entry:
-         * 1. Sudden plug-in step: >= 10 mV rise over baseline or 15s history
-         * 2. Sustained CC rise: delta_15s >= 4 mV (sustained climbing) */
         int32_t const diff_from_baseline = (int32_t)battery_filtered_mv - (int32_t)battery_baseline_mv;
         bool const plug_step = diff_from_baseline >= (int32_t)BATT_CHARGE_STEP_MV ||
                                (battery_history_filled && delta_15s >= (int32_t)BATT_CHARGE_STEP_MV);
@@ -2870,16 +3062,19 @@ static void battery_sample_task(uint32_t now)
 
         if (plug_step || cc_rising) {
             if (battery_trend_counter < 10) battery_trend_counter += 2;
-            if (battery_trend_counter >= BATT_CHARGE_TREND_ENTER) {
+            if (battery_trend_counter >= (plug_step ? BATT_CHARGE_STEP_CONFIRMS : 3)) {
                 battery_charge_peak_mv = battery_filtered_mv;
                 battery_baseline_mv = battery_filtered_mv;
                 battery_no_rise_seconds = 0;
+                battery_trend_counter = 0;
+                battery_reset_history(battery_filtered_mv);
+                led_pwm_enable(true);
                 battery_set_led_state(BATT_LED_CHARGING, now);
                 return;
             }
         } else if (diff_from_baseline < 0) {
-            /* Normal discharge: smoothly follow baseline downward */
-            battery_baseline_mv = (battery_baseline_mv * 7 + battery_filtered_mv) / 8;
+            /* Very slow baseline pull downwards (tau ~ 256s) so temporary backlight doesn't drag baseline down */
+            battery_baseline_mv = (battery_baseline_mv * 255 + battery_filtered_mv + 128) / 256;
             if (battery_trend_counter > 0) battery_trend_counter--;
         } else {
             /* Minor drift: very slow baseline pull and decay trend counter */
@@ -2894,7 +3089,7 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_no_rise_seconds = 0;
         } else {
-            if (battery_no_rise_seconds < 600) battery_no_rise_seconds++;
+            if (battery_no_rise_seconds < 3600) battery_no_rise_seconds++;
         }
         battery_baseline_mv = battery_charge_peak_mv;
 
@@ -2902,6 +3097,7 @@ static void battery_sample_task(uint32_t now)
         if (battery_filtered_mv >= BATT_MAX_MV) {
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_FULL, now);
             return;
         }
@@ -2913,21 +3109,21 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_UNPLUG_SHOW, now);
             return;
         }
 
-        /* In CC range (< 4.10V), if voltage has not risen at all for 45s and is flat/falling, exit to IDLE */
-        if (battery_filtered_mv < BATT_CV_THRESHOLD_MV && battery_no_rise_seconds >= 45 && delta_15s <= 0) {
+        /* In CC range (< 4.10V), if voltage has not risen at all for BATT_NO_RISE_TIMEOUT_S (600s) and flat/falling, exit to IDLE */
+        if (battery_filtered_mv < BATT_CV_THRESHOLD_MV && battery_no_rise_seconds >= BATT_NO_RISE_TIMEOUT_S && delta_15s <= 0) {
             battery_baseline_mv = battery_filtered_mv;
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_IDLE, now);
             return;
         }
-
-        /* In CV range (>= 4.10V / 95%+): REMAINS in CHARGING even with flat voltage! */
         break;
     }
 
@@ -2943,6 +3139,7 @@ static void battery_sample_task(uint32_t now)
             battery_charge_peak_mv = battery_filtered_mv;
             battery_trend_counter = 0;
             battery_no_rise_seconds = 0;
+            battery_reset_history(battery_filtered_mv);
             battery_set_led_state(BATT_LED_UNPLUG_SHOW, now);
             return;
         }
@@ -2993,11 +3190,12 @@ static void battery_telemetry_task(uint32_t now)
         return;
     }
 
+    uint32_t const tx_mv = battery_filtered_mv;
     uint8_t data[KBD_REPORT_LEN] = {
         battery_pct,
         battery_link_state(),
-        (uint8_t)battery_filtered_mv,
-        (uint8_t)(battery_filtered_mv >> 8),
+        (uint8_t)tx_mv,
+        (uint8_t)(tx_mv >> 8),
         battery_sequence++,
         (uint8_t)(0x01u | (battery_material_step ? 0x02u : 0x00u)),
         0,
@@ -3032,16 +3230,20 @@ static void battery_task(void)
         battery_charge_peak_mv = battery_filtered_mv;
         battery_trend_counter = 0;
         battery_no_rise_seconds = 0;
+        battery_reset_history(battery_filtered_mv);
         battery_material_step = true;
         battery_tx_pending = true;
     } else if (battery_led_state == BATT_LED_UNPLUG_SHOW &&
                now - battery_state_started_ms >= BATT_EVENT_SHOW_MS) {
-        battery_led_state = BATT_LED_IDLE;
+        battery_led_state = battery_sample_valid &&
+                            battery_filtered_mv >= BATT_MAX_MV ?
+                            BATT_LED_FULL : BATT_LED_IDLE;
         battery_state_started_ms = now;
         battery_baseline_mv = battery_filtered_mv;
         battery_charge_peak_mv = battery_filtered_mv;
         battery_trend_counter = 0;
         battery_no_rise_seconds = 0;
+        battery_reset_history(battery_filtered_mv);
         battery_material_step = true;
         battery_tx_pending = true;
     }
@@ -3899,6 +4101,90 @@ static void led_blinking_task(void)
     /* Kept off permanently to eliminate glare and save power */
 }
 
+#if HOST_OFF_DORMANT_ENABLE
+/* Core 0 only. Core 1 has already sent HOST_SLEEP to the nRF52840. The only
+ * wake source is a rising edge on MISO (GP16), raised by the Transmitter when
+ * the Receiver reports HOST_ON; a power cycle still works as before. */
+static void __attribute__((noreturn)) host_enter_dormant(void)
+{
+    /* No more SOF: the Sonix keyboard enters USB suspend after 3 ms idle. */
+    pio_usb_host_stop();
+    multicore_reset_core1();
+    hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
+
+    /* Two short magenta pulses: "dormant", not "battery dead". */
+    for (int i = 0; i < 2; ++i) {
+        led_apply((struct rgb_color) { 160, 0, 160 });
+        busy_wait_ms(150);
+        led_off();
+        busy_wait_ms(150);
+    }
+    led_pwm_enable(false);
+
+    uint const led_pins[] = { PIN_LED_R, PIN_LED_G, PIN_LED_B };
+    for (size_t i = 0; i < count_of(led_pins); ++i) {
+        gpio_init(led_pins[i]);
+        gpio_set_dir(led_pins[i], GPIO_OUT);
+        gpio_put(led_pins[i], LED_COMMON_ANODE ? 1 : 0);
+    }
+
+    /* CSN LOW is the nRF52840 System OFF wake source: hold it HIGH. */
+    gpio_put(PIN_SPI_CSN, 1);
+
+    /* Release D+/D- from PIO with host-side pull-downs: idle J state. */
+    busy_wait_ms(5);
+    for (uint pin = USB_HOST_DP_PIN; pin <= USB_HOST_DP_PIN + 1u; ++pin) {
+        gpio_init(pin);
+        gpio_set_dir(pin, GPIO_IN);
+        gpio_pull_down(pin);
+    }
+    adc_run(false);
+
+    /* MISO idles low (Transmitter drives it low in host-sleep, or it is
+     * hi-Z with this pull-down). Clear any edge latched by SPI traffic. */
+    gpio_init(PIN_SPI_MISO);
+    gpio_set_dir(PIN_SPI_MISO, GPIO_IN);
+    gpio_pull_down(PIN_SPI_MISO);
+    busy_wait_ms(2);
+    gpio_acknowledge_irq(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE);
+    gpio_set_dormant_irq_enabled(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE, true);
+
+    (void)save_and_disable_interrupts();
+
+    /* clk_ref already runs from XOSC: move clk_sys off the PLL, stop the
+     * rest, power the PLLs and ROSC down, then stop XOSC itself. */
+    clock_configure(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF, 0,
+                    12u * MHZ, 12u * MHZ);
+    clock_stop(clk_peri);
+    clock_stop(clk_usb);
+    clock_stop(clk_adc);
+    clock_stop(clk_rtc);
+    pll_deinit(pll_sys);
+    pll_deinit(pll_usb);
+    hw_write_masked(&rosc_hw->ctrl,
+                    ROSC_CTRL_ENABLE_VALUE_DISABLE << ROSC_CTRL_ENABLE_LSB,
+                    ROSC_CTRL_ENABLE_BITS);
+    xosc_dormant();
+
+    /* Woken by the PC. XOSC is running again; ROSC must be back before the
+     * reset because clk_ref restarts from it. A full watchdog reboot gives
+     * clean clocks, PIO-USB enumeration and a new link session. */
+    gpio_set_dormant_irq_enabled(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE, false);
+    gpio_acknowledge_irq(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE);
+    hw_write_masked(&rosc_hw->ctrl,
+                    ROSC_CTRL_ENABLE_VALUE_ENABLE << ROSC_CTRL_ENABLE_LSB,
+                    ROSC_CTRL_ENABLE_BITS);
+    while ((rosc_hw->status & ROSC_STATUS_STABLE_BITS) == 0u) {
+        tight_loop_contents();
+    }
+    watchdog_reboot(0, 0, 0);
+
+    for (;;) {
+        __wfi();
+    }
+}
+#endif
+
 /*--------------------------------------------------------------------+
  *  MAIN
  *--------------------------------------------------------------------*/
@@ -3991,6 +4277,11 @@ int main(void)
         hid_endpoint_diagnostic_task();
 #endif
         led_blinking_task();
+#if HOST_OFF_DORMANT_ENABLE
+        if (host_dormant_ready) {
+            host_enter_dormant();
+        }
+#endif
         /* PIO-USB's repeating 1 ms SOF timer, transactions, and Core 1 __sev()
          * wake WFE instantly without waiting for a hardware interrupt. */
         __wfe();
