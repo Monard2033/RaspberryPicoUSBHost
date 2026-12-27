@@ -145,6 +145,31 @@ static bool dfu_uart_log_allowed(void)
 #define HOST_CHECK_TIMEOUT_MS    600u
 #define HOST_OFF_RADIO_WAIT_MS   2000u
 
+/* Idle DORMANT: after RADIO_INACTIVITY_MS without a key the whole keyboard
+ * sleeps, not only the radio. The nRF52840 goes to System OFF as before; then
+ * core 0 enables USB remote wakeup on the keyboard, stops SOF (the keyboard
+ * suspends) and puts the RP2040 into DORMANT. A key press makes the keyboard
+ * pull its idle-high data line low. That edge wakes the RP2040, which wakes
+ * the nRF52840 and reboots into a clean session; the waking key is lost.
+ * Hardware-proven 2026-12-27: only the pulled-up line may be armed. The
+ * other line is held low by the weak RP2040 pull-down alone, and its noise
+ * ended DORMANT within milliseconds.
+ * Not entered while charging (the LED keeps showing the charge) or when the
+ * keyboard does not declare and accept remote wakeup. In both cases the
+ * radio-only sleep with its periodic host check stays as the fallback.
+ * A PC that is off never waits for this timer: the link-loss detector above
+ * sends the keyboard to DORMANT within seconds on its own. */
+#ifndef IDLE_DORMANT_ENABLE
+#define IDLE_DORMANT_ENABLE 1
+#endif
+#if !HOST_OFF_DORMANT_ENABLE
+#undef IDLE_DORMANT_ENABLE
+#define IDLE_DORMANT_ENABLE 0
+#endif
+/* Suspended bus settle time before the idle levels are read and armed. */
+#define IDLE_DORMANT_BUS_SETTLE_MS 20u
+#define IDLE_DORMANT_CONTROL_TIMEOUT_MS 250u
+
 #define FLASH_STAGING_OFFSET (1024u * 1024u)   /* 1MB offset (safe for 2MB, 4MB, 8MB, 16MB) */
 #define FLASH_STAGING_MAX_SIZE (900u * 1024u)  /* Up to 900KB firmware image size */
 
@@ -398,6 +423,17 @@ static enum radio_power_state radio_power_state = RADIO_AWAKE;
  * reads host_dormant_ready and then takes the whole chip down. */
 static volatile bool host_off_requested;
 static volatile bool host_dormant_ready;
+#if IDLE_DORMANT_ENABLE
+/* Core 1 asks, core 0 takes the chip down, new input withdraws the request. */
+static volatile bool idle_dormant_requested;
+/* Core 0: the keyboard cannot wake a DORMANT RP2040; radio-only sleep stays. */
+static volatile bool idle_dormant_unsupported;
+/* Core 0 only: host_enter_dormant() was called for the idle sleep. */
+static bool idle_dormant_active;
+/* Core 0 only: consecutive failed attempts to enable remote wakeup. */
+static uint8_t idle_dormant_failures;
+static bool battery_allows_idle_dormant(void);
+#endif
 static uint32_t host_off_requested_ms;
 static bool host_link_down_valid;
 static uint32_t host_link_down_since_ms;
@@ -1728,6 +1764,9 @@ static void radio_note_activity(void)
 {
     radio_last_activity_ms = board_millis();
     hid_last_real_activity_ms = radio_last_activity_ms;
+#if IDLE_DORMANT_ENABLE
+    idle_dormant_requested = false;
+#endif
     if (radio_power_state == RADIO_SYSTEM_OFF ||
         radio_power_state == RADIO_POWERING_OFF) {
         radio_wake_requested = true;
@@ -1826,12 +1865,33 @@ static void radio_power_task(void)
         host_link_misses = 0;
     }
 
+#if IDLE_DORMANT_ENABLE
+    /* Core 0 is deciding or already taking the chip down: no radio wake and
+     * no host check until it either sleeps or withdraws the request. */
+    if (idle_dormant_requested) return;
+#endif
+
     if (radio_power_state == RADIO_SYSTEM_OFF) {
         if (radio_wake_requested &&
             (int32_t)(now - radio_transition_after_ms) >= 0) {
             radio_start_wake();
             return;
         }
+#if IDLE_DORMANT_ENABLE
+        /* The radio is off and nothing is pending: hand the chip to core 0.
+         * Wait for the blue sleep cue to finish, and never sleep while the
+         * LED is showing a charge or a battery event. */
+        if (!idle_dormant_unsupported && !radio_sleep_indicator_active &&
+            (int32_t)(now - radio_transition_after_ms) >= 0 &&
+            battery_allows_idle_dormant() &&
+            keyboard_report_is_released() &&
+            !(previous_consumer_valid && previous_consumer_usage != 0) &&
+            !keyboard_led_transfer_active &&
+            usb_host_event_ring_is_empty()) {
+            idle_dormant_requested = true;
+            return;
+        }
+#endif
 #if HOST_OFF_DORMANT_ENABLE && HOST_CHECK_INTERVAL_MS
         /* Periodic host check: a short wake with a few polls, no LED cue. */
         if ((int32_t)(now - radio_host_check_due_ms) >= 0 &&
@@ -2835,6 +2895,17 @@ enum battery_led_state {
 };
 
 static enum battery_led_state battery_led_state = BATT_LED_BOOT;
+
+#if IDLE_DORMANT_ENABLE
+/* CHARGING keeps the keyboard up so its LED stays visible. FULL does not:
+ * without a charger-detect pin it cannot be told apart from a full battery
+ * that was unplugged, and that state lasts for hours. */
+static bool battery_allows_idle_dormant(void)
+{
+    return battery_led_state == BATT_LED_IDLE ||
+           battery_led_state == BATT_LED_FULL;
+}
+#endif
 static uint32_t battery_state_started_ms;
 static uint32_t battery_slope_enable_after_ms;
 static uint32_t battery_filtered_mv;
@@ -3720,6 +3791,10 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance,
         kbd_dev_addr = dev_addr;
         kbd_instance = instance;
         kbd_is_mounted = true;
+#if IDLE_DORMANT_ENABLE
+        idle_dormant_unsupported = false;
+        idle_dormant_failures = 0;
+#endif
         keyboard_input_report_id = 0;
         keyboard_led_output_report_id = 0;
         keyboard_led_output_report_len = 1;
@@ -4167,12 +4242,20 @@ static void __attribute__((noreturn)) host_enter_dormant(void)
     multicore_reset_core1();
     hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
 
-    /* Two short magenta pulses: "dormant", not "battery dead". */
-    for (int i = 0; i < 2; ++i) {
-        led_apply((struct rgb_color) { 160, 0, 160 });
-        busy_wait_ms(150);
+#if IDLE_DORMANT_ENABLE
+    if (idle_dormant_active) {
+        /* Core 1 already showed the blue radio-sleep cue. */
         led_off();
-        busy_wait_ms(150);
+    } else
+#endif
+    {
+        /* Two short magenta pulses: "dormant", not "battery dead". */
+        for (int i = 0; i < 2; ++i) {
+            led_apply((struct rgb_color) { 160, 0, 160 });
+            busy_wait_ms(150);
+            led_off();
+            busy_wait_ms(150);
+        }
     }
     led_pwm_enable(false);
 
@@ -4201,29 +4284,74 @@ static void __attribute__((noreturn)) host_enter_dormant(void)
     gpio_set_dir(PIN_SPI_MISO, GPIO_IN);
     gpio_pull_down(PIN_SPI_MISO);
     busy_wait_ms(2);
-    gpio_acknowledge_irq(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE);
-    gpio_set_dormant_irq_enabled(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE, true);
+
+    bool wake_armed = false;
+#if IDLE_DORMANT_ENABLE
+    uint usb_wake_pin = USB_HOST_DP_PIN;
+    if (idle_dormant_active) {
+        /* The suspended keyboard holds idle J: one data line high through
+         * its 1.5 k pull-up, the other low through the weak RP2040 pull-down
+         * only. Remote wakeup drives K, which pulls the high line low. Arm
+         * that line alone; MISO floats while the nRF52840 is in System OFF
+         * and stays unarmed for the same reason. */
+        busy_wait_ms(IDLE_DORMANT_BUS_SETTLE_MS);
+        bool const dp_high = gpio_get(USB_HOST_DP_PIN);
+        bool const dm_high = gpio_get(USB_HOST_DP_PIN + 1u);
+
+        if (dp_high != dm_high) {
+            usb_wake_pin = dp_high ? USB_HOST_DP_PIN : USB_HOST_DP_PIN + 1u;
+            gpio_acknowledge_irq(usb_wake_pin,
+                                 GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL);
+            gpio_set_dormant_irq_enabled(usb_wake_pin, GPIO_IRQ_EDGE_FALL,
+                                         true);
+            wake_armed = true;
+        }
+        /* No idle J (keyboard gone meanwhile): nothing could end DORMANT,
+         * so skip it and reboot straight away. */
+    } else
+#endif
+    {
+        gpio_acknowledge_irq(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE);
+        gpio_set_dormant_irq_enabled(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE, true);
+        wake_armed = true;
+    }
 
     (void)save_and_disable_interrupts();
 
-    /* clk_ref already runs from XOSC: move clk_sys off the PLL, stop the
-     * rest, power the PLLs and ROSC down, then stop XOSC itself. */
-    clock_configure(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF, 0,
-                    12u * MHZ, 12u * MHZ);
-    clock_stop(clk_peri);
-    clock_stop(clk_usb);
-    clock_stop(clk_adc);
-    clock_stop(clk_rtc);
-    pll_deinit(pll_sys);
-    pll_deinit(pll_usb);
-    hw_write_masked(&rosc_hw->ctrl,
-                    ROSC_CTRL_ENABLE_VALUE_DISABLE << ROSC_CTRL_ENABLE_LSB,
-                    ROSC_CTRL_ENABLE_BITS);
-    xosc_dormant();
+    if (wake_armed) {
+        /* clk_ref already runs from XOSC: move clk_sys off the PLL, stop the
+         * rest, power the PLLs and ROSC down, then stop XOSC itself. */
+        clock_configure(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF, 0,
+                        12u * MHZ, 12u * MHZ);
+        clock_stop(clk_peri);
+        clock_stop(clk_usb);
+        clock_stop(clk_adc);
+        clock_stop(clk_rtc);
+        pll_deinit(pll_sys);
+        pll_deinit(pll_usb);
+        hw_write_masked(&rosc_hw->ctrl,
+                        ROSC_CTRL_ENABLE_VALUE_DISABLE << ROSC_CTRL_ENABLE_LSB,
+                        ROSC_CTRL_ENABLE_BITS);
+        xosc_dormant();
+    }
 
-    /* Woken by the PC. XOSC is running again; ROSC must be back before the
-     * reset because clk_ref restarts from it. A full watchdog reboot gives
-     * clean clocks, PIO-USB enumeration and a new link session. */
+#if IDLE_DORMANT_ENABLE
+    if (idle_dormant_active) {
+        if (wake_armed) {
+            gpio_set_dormant_irq_enabled(usb_wake_pin, GPIO_IRQ_EDGE_FALL,
+                                         false);
+        }
+        /* The nRF52840 is in System OFF: wake it now so it has booted
+         * before the rebooted firmware sends its first frame. */
+        gpio_put(PIN_SPI_CSN, 0);
+        busy_wait_us(100);
+        gpio_put(PIN_SPI_CSN, 1);
+    }
+#endif
+
+    /* Woken by the PC or by a key. XOSC is running again; ROSC must be back
+     * before the reset because clk_ref restarts from it. A full watchdog
+     * reboot gives clean clocks, PIO-USB enumeration and a new link session. */
     gpio_set_dormant_irq_enabled(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE, false);
     gpio_acknowledge_irq(PIN_SPI_MISO, GPIO_IRQ_EDGE_RISE);
     hw_write_masked(&rosc_hw->ctrl,
@@ -4237,6 +4365,112 @@ static void __attribute__((noreturn)) host_enter_dormant(void)
     for (;;) {
         __wfi();
     }
+}
+#endif
+
+#if IDLE_DORMANT_ENABLE
+static volatile uint8_t idle_control_result;
+
+static void idle_control_done_cb(tuh_xfer_t *xfer)
+{
+    idle_control_result = (uint8_t)xfer->result;
+}
+
+/* TinyUSB's own blocking transfers have no timeout; a keyboard that stops
+ * answering must not freeze core 0, so wait with a deadline instead. */
+static bool idle_control_wait(void)
+{
+    absolute_time_t const deadline =
+        make_timeout_time_ms(IDLE_DORMANT_CONTROL_TIMEOUT_MS);
+
+    while (idle_control_result == XFER_RESULT_INVALID) {
+        if (time_reached(deadline)) return false;
+        tuh_task();
+    }
+    return idle_control_result == XFER_RESULT_SUCCESS;
+}
+
+/* Core 0 main-loop context (never inside a TinyUSB callback), SOF still
+ * running. Returns only when the sleep was called off. */
+static void idle_dormant_enter(void)
+{
+    static uint8_t config_header[16] TU_ATTR_ALIGNED(4);
+    bool wake_capable = false;
+    /* A clear "no" from the keyboard is final; a busy control pipe or a
+     * timeout only costs one of a few attempts. */
+    bool refused = !(kbd_is_mounted && kbd_dev_addr != 0);
+
+    if (kbd_is_mounted && kbd_dev_addr != 0) {
+        /* Let a pending LED SET_REPORT leave the control pipe first. */
+        absolute_time_t const deadline =
+            make_timeout_time_ms(IDLE_DORMANT_CONTROL_TIMEOUT_MS);
+        while (keyboard_led_transfer_active && !time_reached(deadline)) {
+            tuh_task();
+        }
+
+        memset(config_header, 0, sizeof(config_header));
+        idle_control_result = XFER_RESULT_INVALID;
+        if (tuh_descriptor_get_configuration(
+                kbd_dev_addr, 0, config_header,
+                sizeof(tusb_desc_configuration_t),
+                idle_control_done_cb, 0) &&
+            idle_control_wait()) {
+            tusb_desc_configuration_t const *config =
+                (tusb_desc_configuration_t const *)config_header;
+
+            if ((config->bmAttributes &
+                 TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP) == 0) {
+                refused = true;
+            } else {
+                tusb_control_request_t const request = {
+                    .bmRequestType_bit = {
+                        .recipient = TUSB_REQ_RCPT_DEVICE,
+                        .type = TUSB_REQ_TYPE_STANDARD,
+                        .direction = TUSB_DIR_OUT,
+                    },
+                    .bRequest = TUSB_REQ_SET_FEATURE,
+                    .wValue = TUSB_REQ_FEATURE_REMOTE_WAKEUP,
+                    .wIndex = 0,
+                    .wLength = 0,
+                };
+                tuh_xfer_t xfer = {
+                    .daddr = kbd_dev_addr,
+                    .ep_addr = 0,
+                    .setup = &request,
+                    .buffer = NULL,
+                    .complete_cb = idle_control_done_cb,
+                    .user_data = 0,
+                };
+
+                idle_control_result = XFER_RESULT_INVALID;
+                wake_capable = tuh_control_xfer(&xfer) && idle_control_wait();
+                if (idle_control_result == XFER_RESULT_STALLED) {
+                    refused = true;
+                }
+            }
+        }
+    }
+
+    if (!wake_capable) {
+        /* No key could end DORMANT: keep the radio-only sleep instead, for
+         * good once the keyboard said no or three attempts failed. */
+        if (refused || ++idle_dormant_failures >= 3u) {
+            idle_dormant_unsupported = true;
+        }
+        idle_dormant_requested = false;
+        return;
+    }
+    idle_dormant_failures = 0;
+
+    /* A key that arrived meanwhile wins: core 1 withdrew the request, or the
+     * event is still waiting in the ring. */
+    if (!idle_dormant_requested || !usb_host_event_ring_is_empty()) {
+        idle_dormant_requested = false;
+        return;
+    }
+
+    idle_dormant_active = true;
+    host_enter_dormant();
 }
 #endif
 
@@ -4336,6 +4570,11 @@ int main(void)
         if (host_dormant_ready) {
             host_enter_dormant();
         }
+#if IDLE_DORMANT_ENABLE
+        if (idle_dormant_requested) {
+            idle_dormant_enter();
+        }
+#endif
 #endif
         /* PIO-USB's repeating 1 ms SOF timer, transactions, and Core 1 __sev()
          * wake WFE instantly without waiting for a hardware interrupt. */
