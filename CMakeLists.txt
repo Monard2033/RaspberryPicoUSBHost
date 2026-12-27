@@ -198,6 +198,79 @@ add_custom_command(TARGET WirelessKeyboardSafe POST_BUILD
     COMMENT "Updating firmware/WirelessKeyboardSafe.uf2 (no-OTA safe image)"
 )
 
+# === Quick-test variant: the normal firmware with a 30 s inactivity timeout
+# instead of 5 minutes, so the idle sleep can be checked without the wait.
+# Never written over the normal images; build on demand with:
+#   cmake --build build --target WirelessKeyboardIdle30s
+add_executable(WirelessKeyboardIdle30s EXCLUDE_FROM_ALL
+    WirelessKeyboard.c
+)
+
+pico_set_program_name(WirelessKeyboardIdle30s "WirelessKeyboardIdle30s")
+pico_set_program_version(WirelessKeyboardIdle30s "0.2")
+
+pico_enable_stdio_usb(WirelessKeyboardIdle30s 0)
+pico_enable_stdio_uart(WirelessKeyboardIdle30s 0)
+
+target_compile_definitions(WirelessKeyboardIdle30s PRIVATE
+    CFG_TUH_ENABLED=1
+    CFG_TUH_RPI_PIO_USB=1
+    CFG_TUH_HID=4
+    CFG_TUH_HID_KEYBOARD=1
+    CFG_TUD_ENABLED=0
+    PIO_USB_USE_TINYUSB
+    WIRELESS_KEYBOARD_OTA_SUPPORT=1
+    PICO_FLASH_SIZE_BYTES=4194304
+    RADIO_INACTIVITY_MS=30000u
+)
+
+target_link_libraries(WirelessKeyboardIdle30s
+    pico_stdlib
+    pico_multicore
+    tinyusb_host
+    tinyusb_board
+    pico_pio_usb
+    hardware_pio
+    hardware_dma
+    hardware_spi
+    hardware_adc
+    hardware_pwm
+    hardware_flash
+    pico_flash
+    hardware_sync
+)
+
+target_include_directories(WirelessKeyboardIdle30s PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}
+    ${PICO_SDK_PATH}/lib/tinyusb/src
+)
+
+target_sources(WirelessKeyboardIdle30s PRIVATE
+    ${PICO_SDK_PATH}/lib/tinyusb/src/portable/raspberrypi/pio_usb/hcd_pio_usb.c
+)
+
+pico_add_extra_outputs(WirelessKeyboardIdle30s)
+
+if(Python3_Interpreter_FOUND)
+    add_custom_command(TARGET WirelessKeyboardIdle30s POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/WirelessKeyboardIdle30s.uf2"
+                "${CMAKE_CURRENT_LIST_DIR}/firmware/WirelessKeyboardIdle30s.uf2"
+        COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_LIST_DIR}/tools/make_ota_package.py"
+                --input "${CMAKE_CURRENT_BINARY_DIR}/WirelessKeyboardIdle30s.bin"
+                --output "${CMAKE_CURRENT_LIST_DIR}/firmware/WirelessKeyboardIdle30s.wkota"
+        COMMENT "Updating firmware/WirelessKeyboardIdle30s.uf2 and .wkota (30 s idle test image)"
+    )
+else()
+    add_custom_command(TARGET WirelessKeyboardIdle30s POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/WirelessKeyboardIdle30s.uf2"
+                "${CMAKE_CURRENT_LIST_DIR}/firmware/WirelessKeyboardIdle30s.uf2"
+        COMMENT "Updating firmware/WirelessKeyboardIdle30s.uf2 (30 s idle test image)"
+    )
+endif()
+
 # RAM-only utility used to diagnose a QSPI flash that refuses UF2/OpenOCD
 # erase operations. It intentionally erases/programs TEST_FLASH_OFFSET.
 add_executable(FlashStatusDiag
