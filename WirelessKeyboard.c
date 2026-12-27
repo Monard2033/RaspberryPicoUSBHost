@@ -112,23 +112,37 @@ static bool dfu_uart_log_allowed(void)
 #ifndef HOST_OFF_DORMANT_ENABLE
 #define HOST_OFF_DORMANT_ENABLE 1
 #endif
-/* Battery telemetry alone reaches the dongle every 20 s, so 20 s with every
- * frame unacknowledged means the dongle is unpowered. A false positive costs
- * little: the sleeping Transmitter wakes the keyboard on the next HOST_ON. */
+/* Link-loss detector: dongle unplugged, or its PC cut the 5 V.
+ * The Transmitter reports "no answer" only after one frame used every ESB
+ * retry (5 x 7 transmissions, ~20 ms). A single miss proves nothing, so from
+ * the first one the RP2040 probes every HOST_LINK_PROBE_MS. The host is gone
+ * when every probe stayed unanswered for HOST_LINK_LOST_MS, with at least
+ * HOST_LINK_LOST_MISSES separate frames. One answered frame clears the
+ * streak, so a radio fade shorter than the window can never trigger it.
+ * A false positive still costs little: the Transmitter's host-sleep queries
+ * find the live Receiver and wake the keyboard again. */
 #ifndef HOST_LINK_LOST_MS
-#define HOST_LINK_LOST_MS        (20u * 1000u)
+#define HOST_LINK_LOST_MS        1000u
 #endif
+#define HOST_LINK_LOST_MISSES    8u
+#define HOST_LINK_PROBE_MS       100u
+/* Observations closer than this may describe the same failed frame. */
+#define HOST_LINK_MISS_GAP_MS    50u
+/* A streak that gets no further report for this long is void. */
+#define HOST_LINK_STALE_MS       1000u
+/* Never go DORMANT before the boot battery display has finished. */
+#define HOST_OFF_MIN_UPTIME_MS   6000u
 /* While the radio sleeps after RADIO_INACTIVITY_MS, wake it this often for a
- * short poll so a PC shut down after a long idle period is still noticed.
+ * short probe so a PC shut down after a long idle period is still noticed.
  * 0 disables the periodic check. */
 #ifndef HOST_CHECK_INTERVAL_MS
-#define HOST_CHECK_INTERVAL_MS   (60u * 1000u)
+#define HOST_CHECK_INTERVAL_MS   3000u
 #endif
-/* The reply to poll N is visible on MISO from poll N+2 (snapshot is armed
- * right after each transaction), so three polls cover one round trip. */
-#define HOST_CHECK_POLLS         3u
-#define HOST_CHECK_POLL_MS       150u
-#define HOST_CHECK_TIMEOUT_MS    1500u
+/* The result of poll N is visible on MISO from poll N+2 (the snapshot is
+ * armed right after each transaction). The check polls at this pace until
+ * the link has answered either way, or gives up after the timeout. */
+#define HOST_CHECK_POLL_MS       40u
+#define HOST_CHECK_TIMEOUT_MS    600u
 #define HOST_OFF_RADIO_WAIT_MS   2000u
 
 #define FLASH_STAGING_OFFSET (1024u * 1024u)   /* 1MB offset (safe for 2MB, 4MB, 8MB, 16MB) */
@@ -163,7 +177,7 @@ static bool dfu_uart_log_allowed(void)
 #define SPI_RETRY_GUARD_US   100u  /* pause between MISO-triggered retries   */
 #define SPI_MAX_RETRIES      8u    /* safety cap (8 × ~116 us ≈ 1 ms worst)  */
 #define SPI_ACK_POLL_MS 100u
-#define SPI_ACK_POLL_IDLE_MS 1000u
+#define SPI_ACK_POLL_IDLE_MS 250u
 #define SPI_ACK_POLL_DFU_MS  1u
 #define SPI_ACK_POLL_QUIET_MS 20u
 #define OTA_RADIO_DISCOVERY_MS 30000u
@@ -387,9 +401,12 @@ static volatile bool host_dormant_ready;
 static uint32_t host_off_requested_ms;
 static bool host_link_down_valid;
 static uint32_t host_link_down_since_ms;
+static uint32_t host_link_miss_ms;
+static uint32_t host_link_news_ms;
+static uint8_t host_link_misses;
 static bool radio_host_check_active;
+static bool radio_host_check_answered;
 static uint32_t radio_host_check_started_ms;
-static uint8_t radio_host_check_polls;
 static bool radio_host_check_quiet_sleep;
 static uint32_t radio_host_check_due_ms;
 static uint32_t radio_last_activity_ms;
@@ -1284,10 +1301,19 @@ static void host_off_request(char const *reason)
     if (dfu_session_active) return;
 #endif
     if (host_off_requested) return;
+    if (board_millis() < HOST_OFF_MIN_UPTIME_MS) return;
     host_off_requested_ms = board_millis();
     host_off_requested = true;
     printf("[POWER] Host off (%s): entering DORMANT\n", reason);
 #endif
+}
+
+/* The Receiver acknowledged a frame: any miss streak is over. */
+static void host_link_answered(void)
+{
+    host_link_down_valid = false;
+    host_link_misses = 0;
+    radio_host_check_answered = true;
 }
 
 static void spi_process_ack(uint8_t const rx[LINK_FRAME_LEN])
@@ -1301,15 +1327,23 @@ static void spi_process_ack(uint8_t const rx[LINK_FRAME_LEN])
 
     if (ack.type == LINK_ACK_TYPE_LINK_STATUS) {
         if (ack.data[0] != LINK_STATUS_DOWN) {
-            host_link_down_valid = false;
+            host_link_answered();
             return;
         }
         uint32_t const now = board_millis();
+        host_link_news_ms = now;
         if (!host_link_down_valid) {
             host_link_down_valid = true;
             host_link_down_since_ms = now;
-        } else if ((uint32_t)(now - host_link_down_since_ms) >=
-                   HOST_LINK_LOST_MS) {
+            host_link_miss_ms = now;
+            host_link_misses = 1;
+        } else if ((uint32_t)(now - host_link_miss_ms) >=
+                   HOST_LINK_MISS_GAP_MS) {
+            host_link_miss_ms = now;
+            if (host_link_misses < 0xFFu) host_link_misses++;
+        }
+        if (host_link_misses >= HOST_LINK_LOST_MISSES &&
+            (uint32_t)(now - host_link_down_since_ms) >= HOST_LINK_LOST_MS) {
             host_off_request("dongle unreachable");
         }
         return;
@@ -1318,7 +1352,7 @@ static void spi_process_ack(uint8_t const rx[LINK_FRAME_LEN])
     /* Typed frames came from a live Receiver. Type 0 is only the fresh-boot
      * placeholder of a just-woken nRF and says nothing about the link. */
     if (ack.type != 0x00u) {
-        host_link_down_valid = false;
+        host_link_answered();
     }
 
     if (ack.type == LINK_ACK_TYPE_HOST_STATE) {
@@ -1637,8 +1671,11 @@ static void spi_ack_poll_task(void)
     }
 #endif
 
-    uint32_t const interval = radio_host_check_active ?
-                              HOST_CHECK_POLL_MS : SPI_ACK_POLL_IDLE_MS;
+    /* Probe fast while a miss streak is open or a host check is waiting for
+     * its answer; otherwise keep the relaxed idle pace. */
+    uint32_t const interval =
+        host_link_down_valid ? HOST_LINK_PROBE_MS :
+        radio_host_check_active ? HOST_CHECK_POLL_MS : SPI_ACK_POLL_IDLE_MS;
 
     if (radio_power_state != RADIO_AWAKE || spi_retry_pending ||
         spi_input_queue_count != 0 || battery_spi_pending ||
@@ -1650,9 +1687,6 @@ static void spi_ack_poll_task(void)
 
     spi_last_ack_poll_ms = now;
     spi_send_control_command(LINK_CONTROL_POLL_ACK);
-    if (radio_host_check_active && radio_host_check_polls < 0xFFu) {
-        radio_host_check_polls++;
-    }
 }
 
 static bool keyboard_report_is_released(void)
@@ -1786,6 +1820,12 @@ static void radio_power_task(void)
         return;
     }
 
+    if (host_link_down_valid &&
+        (uint32_t)(now - host_link_news_ms) >= HOST_LINK_STALE_MS) {
+        host_link_down_valid = false;
+        host_link_misses = 0;
+    }
+
     if (radio_power_state == RADIO_SYSTEM_OFF) {
         if (radio_wake_requested &&
             (int32_t)(now - radio_transition_after_ms) >= 0) {
@@ -1797,7 +1837,7 @@ static void radio_power_task(void)
         if ((int32_t)(now - radio_host_check_due_ms) >= 0 &&
             (int32_t)(now - radio_transition_after_ms) >= 0) {
             radio_host_check_active = true;
-            radio_host_check_polls = 0;
+            radio_host_check_answered = false;
             radio_host_check_started_ms = now;
             radio_start_wake();
         }
@@ -1811,20 +1851,22 @@ static void radio_power_task(void)
         }
 
         /* The control frame and its SPI safety copy have both completed.
-         * Battery is latest-state-only and must never postpone System OFF. */
+         * Battery is latest-state-only and must never postpone System OFF.
+         * A quiet host check re-arms it only if it dropped a frame, so the
+         * checks never raise the telemetry rate above its normal period. */
+        if (battery_spi_pending || !radio_host_check_quiet_sleep) {
+            battery_tx_pending = true;
+        }
         battery_spi_pending = false;
-        battery_tx_pending = true;
+        host_link_down_valid = false;
+        host_link_misses = 0;
         /* A host-check cycle goes back to sleep silently (no blue blink). */
         radio_sleep_indicator_active = !radio_host_check_quiet_sleep;
         radio_host_check_quiet_sleep = false;
         radio_sleep_indicator_started_ms = now;
         radio_power_state = RADIO_SYSTEM_OFF;
         radio_transition_after_ms = now + RADIO_OFF_SETTLE_MS;
-        /* After a "dongle unreachable" check, confirm it HOST_LINK_LOST_MS
-         * later instead of waiting a whole normal check interval. */
-        radio_host_check_due_ms = now + (host_link_down_valid ?
-                                         HOST_LINK_LOST_MS :
-                                         HOST_CHECK_INTERVAL_MS);
+        radio_host_check_due_ms = now + HOST_CHECK_INTERVAL_MS;
 #if PERIODIC_DEBUG
         printf("[POWER] nRF52840 System OFF control completed\n");
 #endif
@@ -1870,9 +1912,15 @@ static void radio_power_task(void)
         return;
     }
 
+    /* A miss streak is open: keep the radio up and let the detector finish.
+     * It ends in host_off_request() or with an answered frame. */
+    if (host_link_down_valid) {
+        return;
+    }
+
     if (radio_host_check_active) {
-        /* Stay up until the Receiver's reply has had time to reach MISO. */
-        if (radio_host_check_polls < HOST_CHECK_POLLS &&
+        /* Stay up until the link has answered either way. */
+        if (!radio_host_check_answered &&
             (uint32_t)(now - radio_host_check_started_ms) <
                 HOST_CHECK_TIMEOUT_MS) {
             return;
@@ -1881,6 +1929,11 @@ static void radio_power_task(void)
         /* Real input during the check restarts the normal idle timer. */
         radio_host_check_quiet_sleep =
             (uint32_t)(now - radio_last_activity_ms) >= RADIO_INACTIVITY_MS;
+    }
+
+    if ((uint32_t)(now - radio_last_activity_ms) < RADIO_INACTIVITY_MS) {
+        /* Real input since the last check: the next sleep is a normal one. */
+        radio_host_check_quiet_sleep = false;
     }
 
     if ((uint32_t)(now - radio_last_activity_ms) < RADIO_INACTIVITY_MS ||
@@ -1893,8 +1946,10 @@ static void radio_power_task(void)
 
     /* Drop/retain only the latest low-priority telemetry; it will be sent
      * after a real keyboard/Consumer wake, never as a wake source itself. */
+    if (battery_spi_pending || !radio_host_check_quiet_sleep) {
+        battery_tx_pending = true;
+    }
     battery_spi_pending = false;
-    battery_tx_pending = true;
     uint8_t const command[KBD_REPORT_LEN] = {
         LINK_CONTROL_SYSTEM_OFF, 0, 0, 0, 0, 0, 0, 0
     };
